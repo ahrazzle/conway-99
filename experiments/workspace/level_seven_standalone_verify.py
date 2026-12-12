@@ -15,12 +15,24 @@ every check remains active under `python3 -O`):
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 from fractions import Fraction
 from itertools import combinations
 from math import comb, isqrt
 from pathlib import Path
 from typing import Mapping
 
+
+# The certificate chooses multipliers. The hypotheses come from
+# research/eigenlattices/level_seven.md and the selected rank profile.
+CERTIFICATE_RANKS = (28, 30, 32)
+CERTIFICATE_ORDER = 14
+LIMITS = {"7": 990, "8": 148995}
+UPPER_ROWS = {f"zero_L{i}": (i, 0) for i in range(1, 7)}
+UPPER_ROWS.update({f"bound_L{i}": (int(i), limit) for i, limit in LIMITS.items()})
+MAX_CERTIFICATE_BYTES = 65536
 
 ZERO = Fraction(0)
 ONE = Fraction(1)
@@ -151,37 +163,50 @@ def verify_fano_35_triples_closure() -> dict[str, object]:
 
 
 def verify_certificate_dict(cert: Mapping[str, object], basis: list[list[int]]) -> dict[str, object]:
-    rank_raw = cert["rank"]
-    if isinstance(rank_raw, bool) or not isinstance(rank_raw, int):
-        raise ValueError(f"Certificate rank must be an even integer, got {rank_raw!r}.")
-    rank = rank_raw
-    if rank < 0 or rank % 2 != 0:
-        raise ValueError(f"Certificate rank must be a non-negative even integer, got {rank}.")
-    sparse = bool(cert.get("sparse", False))
-    limits_raw = cert["limits"]
+    """Check a committed profile against a trusted, independently computed basis."""
+    if not isinstance(cert, Mapping):
+        raise ValueError("Expected a certificate object.")
+    fields = {"rank", "order", "limits", "weights"}
+    if set(cert) not in (fields, fields | {"sparse"}):
+        raise ValueError("Unexpected or missing certificate fields.")
+    rank = cert["rank"]
+    if type(rank) is not int or rank not in CERTIFICATE_RANKS:
+        raise ValueError("Expected rank 28, 30 or 32.")
+    if type(cert["order"]) is not int or cert["order"] != CERTIFICATE_ORDER:
+        raise ValueError("Expected Fourier order 14.")
+    sparse = rank == 32
+    if cert.get("sparse", False) is not sparse:
+        raise ValueError("Only rank 32 uses the sparse floors.")
+    limits = cert["limits"]
+    if (not isinstance(limits, Mapping) or dict(limits) != LIMITS
+            or any(type(v) is not int for v in limits.values())):
+        raise ValueError("Expected the proved upper limits at indices 7 and 8.")
     weights_raw = cert["weights"]
-    if not isinstance(limits_raw, Mapping) or not isinstance(weights_raw, Mapping):
-        raise TypeError("Certificate limits and weights must be mappings.")
-    limits = {str(k): int(v) for k, v in limits_raw.items()}
+    if not isinstance(weights_raw, Mapping) or not weights_raw:
+        raise ValueError("Expected a nonempty weight object.")
     floors = SPARSE_DUAL_FLOORS if sparse else BASE_DUAL_FLOORS
 
     rows = [ZERO] * 15
     rhs = ZERO
     for tag, w_str in weights_raw.items():
-        w = Fraction(str(w_str))
-        if w < ZERO:
-            raise ValueError(f"Negative certificate weight on {tag}: {w}")
+        if type(tag) is not str:
+            raise ValueError("Expected a string constraint name.")
+        if (type(w_str) is not str or len(w_str) > 128
+                or not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", w_str)):
+            raise ValueError("Expected a positive rational string.")
+        w = Fraction(w_str)
+        if str(w) != w_str:
+            raise ValueError("Weight must be in reduced form.")
         if tag in ("mass_L", "mass_L_rev", "mass_K", "mass_K_rev"):
             side = tag[5]
             idx = 0
             val = 1
             sign = -1 if tag.endswith("rev") else 1
-        elif tag.startswith(("zero_L", "bound_L")):
+        elif tag in UPPER_ROWS:
             side = "L"
-            idx = int(tag.split("L")[1])
-            val = limits.get(str(idx), 0)
+            idx, val = UPPER_ROWS[tag]
             sign = -1
-        elif tag[0] in ("K", "L") and tag[1:].isdigit():
+        elif re.fullmatch(r"[KL](?:[1-9]|1[0-4])", tag):
             side = tag[0]
             idx = int(tag[1:])
             val = floors.get(idx, 0) if side == "K" else 0
@@ -241,20 +266,48 @@ def verify_unified_dual_all_ranks(basis: list[list[int]]) -> dict[str, object]:
     }
 
 
+def _unique_object(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate certificate key.")
+    return values
+
+
+def _read_certificate(path: Path):
+    # The three committed JSON files are under 1 KiB each. Bound the read
+    # even when the filesystem reports a zero size.
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Expected a regular certificate file.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with open(path, "rb", opener=lambda name, _: os.open(name, flags)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Expected a regular certificate file.")
+        raw = stream.read(MAX_CERTIFICATE_BYTES + 1)
+    if len(raw) > MAX_CERTIFICATE_BYTES:
+        raise ValueError("Certificate exceeds the size limit.")
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+
+
 def run_all_checks(cert_dir: Path | None = None) -> dict[str, object]:
     workspace = cert_dir if cert_dir is not None else Path(__file__).resolve().parent
-    _th, _e4, _e47, basis = compute_level7_eta_basis(14)
+    expected = {f"level-seven-certificate-{r}.json": r for r in CERTIFICATE_RANKS}
+    found = {path.name for path in workspace.glob("level-seven-certificate-*.json")}
+    if set(expected) - found:
+        raise FileNotFoundError("Missing certificate for rank 28, 30 or 32.")
+    if found - set(expected):
+        raise ValueError("Unexpected level-seven certificate filename.")
+
+    _th, _e4, _e47, basis = compute_level7_eta_basis(CERTIFICATE_ORDER)
+    committed_results: dict[str, dict[str, object]] = {}
+    for name, rank in expected.items():
+        data = _read_certificate(workspace / name)
+        result = verify_certificate_dict(data, basis)
+        if result["rank"] != rank:
+            raise ValueError(f"Rank does not match {name}.")
+        committed_results[name] = result
+
     controls = verify_rank44_positive_controls(28)
     fano = verify_fano_35_triples_closure()
-
-    cert_paths = sorted(workspace.glob("level-seven-certificate-*.json"))
-    if not cert_paths:
-        raise FileNotFoundError(f"No level-seven-certificate-*.json files found in {workspace}.")
-    committed_results: dict[str, dict[str, object]] = {}
-    for path in cert_paths:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        committed_results[path.name] = verify_certificate_dict(data, basis)
-
     unified = verify_unified_dual_all_ranks(basis)
     return {
         "positive_controls": controls,
